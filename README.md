@@ -164,3 +164,9 @@ pytest -v
 ## License
 
 MIT License — see [LICENSE](LICENSE).
+
+---
+
+## Part of the NOVA Open-Source Suite
+
+This repository is part of the modular [**NOVA Open-Source Suite**](https://github.com/calebhat/nova-suite) — [browse all `nova-suite` repositories on GitHub](https://github.com/calebhat?tab=repositories&q=topic:nova-suite).
