@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "synth-dsp-cli"
+version = "0.1.0"
+description = "Audio DSP command-line toolkit for pitch-synchronous .vitaltable wavetable resynthesis, evolutionary synth patch optimization, 3-stage De-FX & mono-collapse timbre auditing, and local AF_UNIX synth plugin IPC."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+  { name = "calebhat" },
+]
+keywords = [
+  "audio",
+  "dsp",
+  "synthesizer",
+  "wavetable",
+  "vital",
+  "vitaltable",
+  "audio-analysis",
+  "true-peak",
+  "mono-compatibility",
+  "ipc",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Multimedia :: Sound/Audio :: Analysis",
+  "Topic :: Multimedia :: Sound/Audio :: Sound Synthesis",
+]
+dependencies = [
+  "numpy>=1.24",
+  "soundfile>=0.12",
+]
+
+[project.optional-dependencies]
+clap = [
+  "laion-clap>=1.1",
+]
+scipy = [
+  "scipy>=1.10",
+]
+dev = [
+  "pytest>=7.4",
+]
+
+[project.scripts]
+synth-wavetable = "synth_dsp_cli.wavetable:main"
+synth-patch-opt = "synth_dsp_cli.optimizer:main"
+synth-timbre-audit = "synth_dsp_cli.timbre_audit:main"
+synth-ipc-ctl = "synth_dsp_cli.ipc_ctl:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
