@@ -161,6 +161,10 @@ synth-ipc-ctl -i inst-1 raw '{"cmd":"ping"}'
 pytest -v
 ```
 
+## Disclaimer
+
+This is an independent open-source project and is not affiliated with, sponsored by, or endorsed by Vital Audio. References to Vital and `.vitaltable` describe file-format compatibility only; all trademarks are the property of their respective owners.
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).
