@@ -250,6 +250,295 @@ def normalize_track_color_hex(raw_color: Any, track_name: str, track_type: str =
     return ROLE_DEFAULT_COLORS.get(role, "#8B5CF6")
 
 
+def _track_compatible(want_fx: bool, track: dict[str, Any]) -> bool:
+    ttype = str(track.get("type") or "").lower()
+    return (want_fx and ttype in ("audio", "effect", "hybrid")) or (
+        not want_fx and ttype in ("instrument", "hybrid")
+    )
+
+
+def _inst_sort_key(entry: dict[str, Any]) -> tuple[float, int, str]:
+    return (
+        float(entry.get("created_at") or 0.0),
+        int(entry.get("instance_index") or 0),
+        str(entry.get("id") or ""),
+    )
+
+
+def sync_tracks_ipc(
+    *,
+    tracks_list: list[dict[str, Any]] | None = None,
+    live_instances: list[dict[str, Any]] | None = None,
+    track_socket_map: dict[str, dict[str, Any]] | None = None,
+    registry_path: str | Path | None = None,
+    exclude_instrument_names: tuple[str, ...] = ("drums",),
+    exclude_fx_substrings: tuple[str, ...] = ("live guitar", "live bass"),
+    timeout: float = 1.5,
+) -> dict[str, Any]:
+    """Match DAW tracks to live AF_UNIX plugin sockets and broadcast parallel `set_track_meta` IPC.
+
+    Disambiguates duplicate track names deterministically across 4 passes:
+      1. Optional pinned `track_socket_map` (`track_id -> {"socket": ...}`), respecting host authority.
+      2a. Authoritative host-reported track names (`track_source == "host"`), chronological tie-break.
+      2b. Non-host `entry["track"]` exact match only when unique among unclaimed instances of same type.
+      3. Remaining FX instances -> audio/effect/hybrid tracks; Synth instances -> instrument/hybrid tracks.
+    """
+    t0 = time.monotonic()
+    live = (
+        list(live_instances)
+        if live_instances is not None
+        else list_instances(registry_path=registry_path)
+    )
+    if not live:
+        return {
+            "ok": True,
+            "synced_count": 0,
+            "ipc_applied_count": 0,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3),
+            "assignments": [],
+            "reason": "no_live_synth_instances",
+        }
+
+    all_tracks: list[dict[str, Any]] = []
+    if tracks_list is not None:
+        all_tracks = [dict(t) for t in tracks_list if isinstance(t, dict)]
+    else:
+        try:
+            from bitwig_python_bridge import BitwigBridge  # type: ignore[import-not-found]
+
+            bw = BitwigBridge(timeout=2.5)
+            listing = bw.list_tracks()
+            all_tracks = list(listing.get("tracks") or []) + list(listing.get("effectTracks") or [])
+        except Exception as exc:
+            return {
+                "ok": False,
+                "synced_count": 0,
+                "ipc_applied_count": 0,
+                "error": f"tracks_unavailable: {exc}",
+                "assignments": [],
+            }
+
+    if not all_tracks:
+        return {
+            "ok": True,
+            "synced_count": 0,
+            "ipc_applied_count": 0,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3),
+            "assignments": [],
+        }
+
+    track_cache = dict(track_socket_map) if isinstance(track_socket_map, dict) else {}
+    live_by_sock = {str(e.get("socket") or ""): e for e in live if e.get("socket")}
+    track_by_id = {str(t.get("id") or ""): t for t in all_tracks if t.get("id")}
+    tracks_by_low: dict[str, list[dict[str, Any]]] = {}
+    for tr in all_tracks:
+        low = str(tr.get("name") or "").strip().lower()
+        if low:
+            tracks_by_low.setdefault(low, []).append(tr)
+
+    claimed_socks: set[str] = set()
+    claimed_tids: set[str] = set()
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+    # Pass 1: Pinned track -> socket map
+    for tid, cent in track_cache.items():
+        sk = str((cent or {}).get("socket") or "")
+        tr = track_by_id.get(str(tid))
+        inst = live_by_sock.get(sk)
+        if tr is not None and inst is not None and sk not in claimed_socks and str(tid) not in claimed_tids:
+            want_fx = str(inst.get("type") or "synth").lower() == "fx"
+            if _track_compatible(want_fx, tr):
+                host_src = str(inst.get("track_source") or "").lower() == "host"
+                inst_tr_low = str(inst.get("track") or "").strip().lower()
+                tr_low = str(tr.get("name") or "").strip().lower()
+                if host_src and inst_tr_low and inst_tr_low != tr_low:
+                    continue
+                claimed_socks.add(sk)
+                claimed_tids.add(str(tid))
+                pairs.append((tr, inst))
+
+    # Pass 2a: Authoritative host-reported track names (chronological tie-break)
+    for inst in sorted(live, key=_inst_sort_key):
+        sk = str(inst.get("socket") or "")
+        if not sk or sk in claimed_socks:
+            continue
+        if str(inst.get("track_source") or "").lower() != "host":
+            continue
+        existing_tr_low = str(inst.get("track") or "").strip().lower()
+        if not existing_tr_low:
+            continue
+        want_fx = str(inst.get("type") or "synth").lower() == "fx"
+        for tr in tracks_by_low.get(existing_tr_low, []):
+            tid = str(tr.get("id") or "")
+            if tid and tid not in claimed_tids and _track_compatible(want_fx, tr):
+                claimed_socks.add(sk)
+                claimed_tids.add(tid)
+                pairs.append((tr, inst))
+                break
+
+    # Pass 2b: Non-host `entry["track"]` exact match only when unique among unclaimed instances of same type
+    label_counts: dict[tuple[bool, str], int] = {}
+    for inst in live:
+        sk = str(inst.get("socket") or "")
+        if not sk or sk in claimed_socks:
+            continue
+        existing_tr_low = str(inst.get("track") or "").strip().lower()
+        if existing_tr_low:
+            key = (str(inst.get("type") or "synth").lower() == "fx", existing_tr_low)
+            label_counts[key] = label_counts.get(key, 0) + 1
+
+    for inst in sorted(live, key=_inst_sort_key):
+        sk = str(inst.get("socket") or "")
+        if not sk or sk in claimed_socks:
+            continue
+        existing_tr_low = str(inst.get("track") or "").strip().lower()
+        want_fx = str(inst.get("type") or "synth").lower() == "fx"
+        if not existing_tr_low or label_counts.get((want_fx, existing_tr_low), 0) != 1:
+            continue
+        for tr in tracks_by_low.get(existing_tr_low, []):
+            tid = str(tr.get("id") or "")
+            if tid and tid not in claimed_tids and _track_compatible(want_fx, tr):
+                claimed_socks.add(sk)
+                claimed_tids.add(tid)
+                pairs.append((tr, inst))
+                break
+
+    # Pass 3: Remaining FX -> audio/effect/hybrid; remaining Synth -> instrument/hybrid
+    excl_inst = {n.strip().lower() for n in exclude_instrument_names}
+    excl_fx = tuple(s.strip().lower() for s in exclude_fx_substrings if s.strip())
+    fx_candidates = [
+        t
+        for t in all_tracks
+        if str(t.get("id") or "") not in claimed_tids
+        and str(t.get("type") or "").lower() in ("audio", "effect", "hybrid")
+        and not any(sub in str(t.get("name") or "").lower() for sub in excl_fx)
+    ]
+    synth_candidates = [
+        t
+        for t in all_tracks
+        if str(t.get("id") or "") not in claimed_tids
+        and str(t.get("type") or "").lower() in ("instrument", "hybrid")
+        and str(t.get("name") or "").strip().lower() not in excl_inst
+    ]
+
+    rem_fx_chron = sorted(
+        [
+            e
+            for e in live
+            if str(e.get("socket") or "") not in claimed_socks
+            and str(e.get("type") or "").lower() == "fx"
+        ],
+        key=_inst_sort_key,
+    )
+    unmatched_fx_tracks: list[dict[str, Any]] = []
+    for tr in fx_candidates:
+        if not rem_fx_chron:
+            break
+        tlow = str(tr.get("name") or "").strip().lower()
+        hit = next(
+            (e for e in rem_fx_chron if tlow and tlow in str(e.get("preset_name") or "").lower()),
+            None,
+        )
+        if hit is not None:
+            sk = str(hit.get("socket") or "")
+            claimed_socks.add(sk)
+            claimed_tids.add(str(tr.get("id") or ""))
+            pairs.append((tr, hit))
+            rem_fx_chron = [e for e in rem_fx_chron if str(e.get("socket") or "") != sk]
+        else:
+            unmatched_fx_tracks.append(tr)
+    for tr, inst in zip(unmatched_fx_tracks, rem_fx_chron):
+        sk = str(inst.get("socket") or "")
+        claimed_socks.add(sk)
+        claimed_tids.add(str(tr.get("id") or ""))
+        pairs.append((tr, inst))
+
+    rem_synth_chron = sorted(
+        [
+            e
+            for e in live
+            if str(e.get("socket") or "") not in claimed_socks
+            and str(e.get("type") or "synth").lower() != "fx"
+        ],
+        key=_inst_sort_key,
+    )
+    unmatched_synth_tracks: list[dict[str, Any]] = []
+    for tr in synth_candidates:
+        if not rem_synth_chron:
+            break
+        hit = match_instance_by_track(rem_synth_chron, str(tr.get("name") or ""))
+        if hit is not None:
+            sk = str(hit.get("socket") or "")
+            claimed_socks.add(sk)
+            claimed_tids.add(str(tr.get("id") or ""))
+            pairs.append((tr, hit))
+            rem_synth_chron = [e for e in rem_synth_chron if str(e.get("socket") or "") != sk]
+        else:
+            unmatched_synth_tracks.append(tr)
+    for tr, inst in zip(unmatched_synth_tracks, rem_synth_chron):
+        sk = str(inst.get("socket") or "")
+        claimed_socks.add(sk)
+        claimed_tids.add(str(tr.get("id") or ""))
+        pairs.append((tr, inst))
+
+    if not pairs:
+        return {
+            "ok": True,
+            "synced_count": 0,
+            "ipc_applied_count": 0,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3),
+            "assignments": [],
+        }
+
+    def _send_meta(pair: tuple[dict[str, Any], dict[str, Any]]) -> dict[str, Any]:
+        tr, inst = pair
+        tname = str(tr.get("name") or "Track").strip()
+        ttype = str(tr.get("type") or "instrument")
+        tid = str(tr.get("id") or "")
+        sk = str(inst.get("socket") or "")
+        iid = str(inst.get("id") or "")
+        role = infer_role_from_track_name(tname, ttype)
+        hex_col = normalize_track_color_hex(tr.get("color"), tname, ttype)
+        payload = {
+            "cmd": "set_track_meta",
+            "track": tname,
+            "color": hex_col,
+            "role": role,
+        }
+        try:
+            resp = send_cmd(sk, payload, timeout=min(1.0, timeout))
+        except Exception as exc:
+            resp = {"ok": False, "error": str(exc)}
+        effective_track = str(resp.get("track") or tname).strip() if isinstance(resp, dict) else tname
+        err_str = str(resp.get("error") or "") if isinstance(resp, dict) else ""
+        pre_v2 = (not resp.get("ok")) and ("unknown" in err_str.lower())
+        return {
+            "ok": bool(resp.get("ok") or pre_v2),
+            "ipc_applied": bool(resp.get("ok")),
+            "pre_v2_fallback": pre_v2,
+            "id": iid,
+            "socket": sk,
+            "track": effective_track,
+            "track_id": tid,
+            "color": hex_col,
+            "role": role,
+            **({"host_locked": True} if (isinstance(resp, dict) and resp.get("host_locked")) else {}),
+            **({"error": err_str} if (err_str and not pre_v2) else {}),
+        }
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(pairs))) as pool:
+        assignments = list(pool.map(_send_meta, pairs))
+
+    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 3)
+    return {
+        "ok": all(a.get("ok") for a in assignments),
+        "synced_count": sum(1 for a in assignments if a.get("ok")),
+        "ipc_applied_count": sum(1 for a in assignments if a.get("ipc_applied")),
+        "elapsed_ms": elapsed_ms,
+        "assignments": assignments,
+    }
+
+
 def broadcast_cmd_parallel(
     targets: list[dict[str, Any]],
     payload: dict[str, Any],
@@ -485,6 +774,17 @@ def main(argv: list[str] | None = None) -> int:
     p_meta.add_argument("--color", default=None, help="Hex color (e.g. #8B5CF6)")
     p_meta.add_argument("--role", default=None, help="Role label (default: inferred from track name)")
 
+    p_sync = sub.add_parser(
+        "sync-tracks",
+        aliases=["sync_tracks"],
+        help="Match DAW tracks to live sockets (with duplicate-track disambiguation) and broadcast set_track_meta",
+    )
+    p_sync.add_argument(
+        "--tracks-json",
+        default=None,
+        help="JSON array string or path to JSON file containing track objects [{id, name, type, color?}]",
+    )
+
     p_view = sub.add_parser("view", aliases=["ui-view", "ui_view"], help="Switch plugin UI view mode")
     p_view.add_argument("mode", choices=["perform", "design", "PERFORM", "DESIGN"], help="Target UI view mode")
     p_view.add_argument("--all", dest="sub_all", action="store_true", help="Broadcast view switch to all live instances")
@@ -502,6 +802,23 @@ def main(argv: list[str] | None = None) -> int:
             insts = [e for e in insts if str(e.get("type", "synth")).lower() == args.inst_type.lower()]
         print(json.dumps({"ok": True, "instances": insts}, indent=2))
         return 0
+
+    if cmd == "sync-tracks":
+        tracks_data: list[dict[str, Any]] | None = None
+        if args.tracks_json:
+            raw_t = str(args.tracks_json).strip()
+            p_cand = Path(raw_t)
+            if p_cand.is_file():
+                raw_t = p_cand.read_text(encoding="utf-8")
+            parsed = json.loads(raw_t)
+            tracks_data = parsed.get("tracks", []) if isinstance(parsed, dict) else list(parsed)
+        res_sync = sync_tracks_ipc(
+            tracks_list=tracks_data,
+            registry_path=args.registry,
+            timeout=min(1.5, args.timeout),
+        )
+        print(json.dumps(res_sync, indent=2))
+        return 0 if res_sync.get("ok") else 1
 
     if cmd == "section":
         t0 = time.monotonic()

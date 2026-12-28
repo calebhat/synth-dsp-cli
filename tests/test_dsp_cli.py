@@ -436,6 +436,28 @@ def test_ipc_unix_socket_roundtrip_and_broadcast(tmp_path: Path, monkeypatch: py
         raw_out = json.loads(capsys.readouterr().out)
         assert raw_out["echo_cmd"] == "custom_probe"
         assert any(m.get("cmd") == "custom_probe" and m.get("val") == 7 for m in srv1.received)
+
+        # 6. sync_tracks_ipc with duplicate track names + host_source authority
+        tracks_spec = [
+            {"id": "t-chords-1", "name": "Chords", "type": "instrument", "color": "#3B82F6"},
+            {"id": "t-chords-2", "name": "Chords", "type": "instrument", "color": "#8B5CF6"},
+            {"id": "t-bass", "name": "Bass", "type": "instrument", "color": "#EF4444"},
+        ]
+        res_sync = ipc_ctl.sync_tracks_ipc(tracks_list=tracks_spec, registry_path=reg_path)
+        assert res_sync["ok"] is True
+        assert res_sync["synced_count"] == 2
+        by_id = {a["id"]: a for a in res_sync["assignments"]}
+        assert by_id["inst-chords"]["track"] == "Chords"
+        assert by_id["inst-chords"]["track_id"] == "t-chords-1"
+        assert by_id["inst-bass"]["track"] == "Bass"
+        assert by_id["inst-bass"]["track_id"] == "t-bass"
+
+        # 7. CLI sync-tracks subcommand with inline --tracks-json
+        rc_sync = ipc_ctl.main(["sync-tracks", "--tracks-json", json.dumps(tracks_spec)])
+        assert rc_sync == 0
+        cli_sync_out = json.loads(capsys.readouterr().out)
+        assert cli_sync_out["ok"] is True
+        assert cli_sync_out["synced_count"] == 2
     finally:
         srv1.close()
         srv2.close()
