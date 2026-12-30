@@ -458,6 +458,17 @@ def test_ipc_unix_socket_roundtrip_and_broadcast(tmp_path: Path, monkeypatch: py
         cli_sync_out = json.loads(capsys.readouterr().out)
         assert cli_sync_out["ok"] is True
         assert cli_sync_out["synced_count"] == 2
+
+        # 8. morph-freeze command (default enable=True and --no-enable)
+        rc_mf1 = ipc_ctl.main(["-i", "inst-chords", "morph-freeze"])
+        assert rc_mf1 == 0
+        _ = json.loads(capsys.readouterr().out)
+        assert any(m.get("cmd") == "morph_freeze" and m.get("enable") is True for m in srv1.received)
+
+        rc_mf2 = ipc_ctl.main(["-i", "inst-chords", "morph-freeze", "--no-enable"])
+        assert rc_mf2 == 0
+        _ = json.loads(capsys.readouterr().out)
+        assert any(m.get("cmd") == "morph_freeze" and m.get("enable") is False for m in srv1.received)
     finally:
         srv1.close()
         srv2.close()

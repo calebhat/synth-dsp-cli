@@ -792,6 +792,17 @@ def main(argv: list[str] | None = None) -> int:
     p_raw = sub.add_parser("raw", help="Send an arbitrary JSON command object over IPC")
     p_raw.add_argument("payload", help='JSON object string, e.g. \'{"cmd":"ping"}\'')
 
+    p_mfrz = sub.add_parser(
+        "morph-freeze",
+        aliases=["morph_freeze"],
+        help="Capture and hold current spectral envelope in spectral-morph Freeze mode",
+    )
+    p_mfrz.add_argument(
+        "--no-enable",
+        action="store_true",
+        help="Capture freeze spectrum without forcing morph source to freeze mode",
+    )
+
     args = ap.parse_args(argv)
     cmd = args.cmd.replace("_", "-")
     use_all = bool(args.all or getattr(args, "sub_all", False))
@@ -890,6 +901,8 @@ def main(argv: list[str] | None = None) -> int:
         req = {"cmd": "snapshot_save", "slot": args.slot.upper()}
     elif cmd == "snapshot-recall":
         req = {"cmd": "snapshot_recall", "slot": args.slot.upper()}
+    elif cmd == "morph-freeze":
+        req = {"cmd": "morph_freeze", "enable": not bool(args.no_enable)}
     elif cmd in ("macro-defaults", "init-macros"):
         req = {"cmd": "set_params", "params": {}, "macro_names": MACRO_DEFAULTS}
     elif cmd == "load-sample":
